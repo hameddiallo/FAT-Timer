@@ -1,0 +1,1379 @@
+import 'dart:async';
+import 'dart:math';
+
+import 'package:camera/camera.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../models/sprint_state.dart';
+import '../services/camera_service.dart';
+import '../services/sound_service.dart';
+
+class SprintHomePage extends StatefulWidget {
+  const SprintHomePage({super.key});
+
+  @override
+  State<SprintHomePage> createState() => _SprintHomePageState();
+}
+
+class _SprintHomePageState extends State<SprintHomePage>
+    with TickerProviderStateMixin, WidgetsBindingObserver {
+  static const Color _navy = Color(0xFF0B1B2B);
+  static const Color _navyDeep = Color(0xFF07121E);
+  static const Color _gold = Color(0xFFC9A227);
+  static const Color _ringBlue = Color(0xFF1E5BB8);
+  static const Color _ringYellow = Color(0xFFF2B705);
+  static const Color _ringBlack = Color(0xFF111111);
+  static const Color _ringGreen = Color(0xFF0E8F4A);
+  static const Color _ringRed = Color(0xFFD0342C);
+  String selectedDistance = '60m';
+  SprintStatus status = SprintStatus.ready;
+  String statusMessage = 'Ready';
+  String timeText = '--.---';
+  int startDelay = 5;
+
+  final SoundService _soundService = SoundService();
+  final CameraService _cameraService = CameraService();
+  List<CameraDescription> _cameras = [];
+  bool _cameraLoading = false;
+  String? _cameraError;
+  bool _isCalibrating = false;
+  bool _isCalibrated = false;
+  int _calibrationSecondsRemaining = 3;
+  double _calibrationSum = 0;
+  int _calibrationSamples = 0;
+  double _baselineBrightness = 0;
+  bool _processingFrame = false;
+  int _consecutiveTriggers = 0;
+  Duration? _firstTriggerTime;
+  bool _finishDetected = false;
+  bool _detectionFlash = false;
+  double _sensitivity = 40;
+  late final AnimationController _glowController;
+  Timer? _calibrationTimer;
+
+  int _countdownRemaining = 0;
+  final Stopwatch _stopwatch = Stopwatch();
+  late final Ticker _ticker;
+  int _lastDisplayedTick10 = -1;
+  bool _hasSavedCurrentRun = false;
+  int _sequenceId = 0;
+  final List<Timer> _pendingTimers = [];
+  final Random _rng = Random();
+
+  final List<String> distances = ['30m', '60m', '100m', '200m'];
+  final List<int> delayOptions = [3, 5, 10, 15, 20, 30];
+  final List<_RunEntry> _runHistory = [];
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _soundService.init();
+    _ticker = createTicker(_onTick);
+    _glowController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1200),
+    )..repeat(reverse: true);
+    _loadSensitivity();
+    _initializeCamera();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _ticker.dispose();
+    _soundService.dispose();
+    _glowController.dispose();
+    _cameraService.dispose();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused) {
+      _disposeCamera();
+      return;
+    }
+    if (state == AppLifecycleState.resumed) {
+      if (_cameras.isEmpty) return;
+      _initializeCamera();
+    }
+  }
+
+  Future<void> _initializeCamera() async {
+    if (_cameraLoading) return;
+    setState(() {
+      _cameraLoading = true;
+      _cameraError = null;
+    });
+    try {
+      _cameras = await availableCameras();
+      await _cameraService.initialize(_cameras);
+      _cameraError = _cameraService.errorMessage;
+      _isCalibrated = false;
+    } catch (e) {
+      _cameraError = e.toString();
+    } finally {
+      if (mounted) {
+        setState(() {
+          _cameraLoading = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _startSprint() async {
+    if (!_isCalibrated || _isCalibrating) {
+      setState(() {
+        statusMessage = 'Calibrate before starting.';
+      });
+      return;
+    }
+    await _soundService.unlockForWebIfNeeded();
+    final int currentSequence = ++_sequenceId;
+    _stopwatch
+      ..stop()
+      ..reset();
+    _ticker.stop();
+    _finishDetected = false;
+    _consecutiveTriggers = 0;
+    _firstTriggerTime = null;
+    await _startImageStream();
+    setState(() {
+      status = SprintStatus.waitingToStart;
+      _countdownRemaining = startDelay;
+      _hasSavedCurrentRun = false;
+      statusMessage = startDelay > 0
+          ? 'Get to start line: $startDelay'
+          : 'On your marks';
+      timeText = '--.---';
+      _lastDisplayedTick10 = -1;
+    });
+
+    if (startDelay > 0) {
+      final okDelay =
+          await _runStartDelayCountdown(currentSequence, startDelay);
+      if (!okDelay) return;
+    }
+
+    await _soundService.playOnYourMarks();
+    if (!_isSequenceActive(currentSequence)) return;
+
+    final gapOneMs = 3500 + _rng.nextInt(1501);
+    final okGapOne =
+        await _waitGap(Duration(milliseconds: gapOneMs), currentSequence);
+    if (!okGapOne) return;
+
+    setState(() {
+      status = SprintStatus.countdown;
+      statusMessage = 'Get set';
+    });
+
+    await _soundService.playGetSet();
+    await _soundService.prewarmGunshot();
+    if (!_isSequenceActive(currentSequence)) return;
+
+    final gapTwoMs = 1500 + _rng.nextInt(1501);
+    final okGapTwo =
+        await _waitGap(Duration(milliseconds: gapTwoMs), currentSequence);
+    if (!okGapTwo) return;
+
+    await _soundService.playGunshot(
+      onPlaybackStarted: () {
+        if (!_isSequenceActive(currentSequence)) return;
+        _stopwatch
+          ..reset()
+          ..start();
+        _ticker.start();
+        setState(() {
+          status = SprintStatus.running;
+          statusMessage = 'GO!';
+        });
+      },
+    );
+  }
+
+  void _onTick(Duration _) {
+    if (status != SprintStatus.running) return;
+    final elapsed = _stopwatch.elapsed;
+    final tick10 = elapsed.inMilliseconds ~/ 10;
+    if (tick10 != _lastDisplayedTick10) {
+      _lastDisplayedTick10 = tick10;
+      setState(() {
+        timeText = _formatTime(elapsed);
+      });
+    }
+  }
+
+  String _formatTime(Duration duration) {
+    final milliseconds = duration.inMilliseconds;
+    final seconds = milliseconds / 1000;
+    return seconds.toStringAsFixed(3);
+  }
+
+  void _stopSprint({Duration? overrideElapsed}) {
+    _stopwatch.stop();
+    _ticker.stop();
+    _stopImageStream();
+    setState(() {
+      status = SprintStatus.finished;
+      statusMessage = 'Finished!';
+      timeText = _formatTime(overrideElapsed ?? _stopwatch.elapsed);
+      _hasSavedCurrentRun = false;
+    });
+  }
+
+  void _reset() {
+    _stopwatch
+      ..stop()
+      ..reset();
+    _ticker.stop();
+    _sequenceId++;
+    _cancelPendingTimers();
+    _soundService.stopAll();
+    _calibrationTimer?.cancel();
+    _isCalibrating = false;
+    _isCalibrated = false;
+    _baselineBrightness = 0;
+    _finishDetected = false;
+    _consecutiveTriggers = 0;
+    _firstTriggerTime = null;
+    _disposeCamera();
+    setState(() {
+      status = SprintStatus.ready;
+      statusMessage = 'Ready';
+      timeText = '--.---';
+      _countdownRemaining = 0;
+      _lastDisplayedTick10 = -1;
+      _hasSavedCurrentRun = false;
+    });
+  }
+
+  void _saveRun() {
+    if (status != SprintStatus.finished || _hasSavedCurrentRun) return;
+    setState(() {
+      _hasSavedCurrentRun = true;
+      _runHistory.insert(
+        0,
+        _RunEntry(
+          distance: selectedDistance,
+          time: timeText,
+        ),
+      );
+    });
+  }
+
+  void _cancel() {
+    _reset();
+  }
+
+  Color _getStatusColor() {
+    switch (status) {
+      case SprintStatus.ready:
+        return _ringBlue;
+      case SprintStatus.waitingToStart:
+        return _ringYellow;
+      case SprintStatus.countdown:
+        return _gold;
+      case SprintStatus.running:
+        return _ringGreen;
+      case SprintStatus.finished:
+        return _ringRed;
+    }
+  }
+
+  bool _isSequenceActive(int sequenceId) {
+    return mounted && _sequenceId == sequenceId;
+  }
+
+  Future<bool> _waitGap(Duration duration, int sequenceId) {
+    if (!_isSequenceActive(sequenceId)) {
+      return Future.value(false);
+    }
+    final completer = Completer<bool>();
+    Timer? timer;
+    timer = Timer(duration, () {
+      _pendingTimers.remove(timer);
+      if (!completer.isCompleted) {
+        completer.complete(_isSequenceActive(sequenceId));
+      }
+    });
+    _pendingTimers.add(timer);
+    return completer.future;
+  }
+
+  Future<bool> _runStartDelayCountdown(int sequenceId, int seconds) {
+    if (!_isSequenceActive(sequenceId)) {
+      return Future.value(false);
+    }
+    if (seconds <= 0) {
+      return Future.value(true);
+    }
+    final completer = Completer<bool>();
+    int remaining = seconds;
+    Timer? timer;
+    timer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!_isSequenceActive(sequenceId)) {
+        _pendingTimers.remove(timer);
+        timer?.cancel();
+        if (!completer.isCompleted) {
+          completer.complete(false);
+        }
+        return;
+      }
+      remaining -= 1;
+      if (remaining <= 0) {
+        _pendingTimers.remove(timer);
+        timer?.cancel();
+        if (!completer.isCompleted) {
+          completer.complete(true);
+        }
+        return;
+      }
+      setState(() {
+        _countdownRemaining = remaining;
+        statusMessage = 'Get to start line: $remaining';
+      });
+    });
+    _pendingTimers.add(timer);
+    return completer.future;
+  }
+
+  void _cancelPendingTimers() {
+    for (final timer in _pendingTimers) {
+      timer.cancel();
+    }
+    _pendingTimers.clear();
+  }
+
+  double _thresholdForSensitivity(double value) {
+    const double minThreshold = 4;
+    const double maxThreshold = 30;
+    final t = (value.clamp(1, 100) - 1) / 99;
+    return maxThreshold - (maxThreshold - minThreshold) * t;
+  }
+
+  Future<void> _loadSensitivity() async {
+    final prefs = await SharedPreferences.getInstance();
+    final stored = prefs.getDouble('sprint_sensitivity');
+    if (!mounted) return;
+    setState(() {
+      _sensitivity = stored ?? 40;
+    });
+  }
+
+  Future<void> _saveSensitivity(double value) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble('sprint_sensitivity', value);
+  }
+
+  Future<void> _startImageStream() async {
+    final controller = _cameraService.controller;
+    if (controller == null || !controller.value.isInitialized) return;
+    if (controller.value.isStreamingImages) return;
+    try {
+      await controller.startImageStream(_handleCameraImage);
+    } catch (e) {
+      setState(() {
+        _cameraError = e.toString();
+      });
+    }
+  }
+
+  Future<void> _stopImageStream() async {
+    final controller = _cameraService.controller;
+    if (controller == null) return;
+    if (!controller.value.isStreamingImages) return;
+    try {
+      await controller.stopImageStream();
+    } catch (_) {}
+  }
+
+  Future<void> _disposeCamera() async {
+    await _stopImageStream();
+    _cameraService.dispose();
+    if (!mounted) return;
+    setState(() {
+      _cameraError = null;
+    });
+  }
+
+  void _handleCameraImage(CameraImage image) {
+    if (_processingFrame) return;
+    _processingFrame = true;
+    try {
+      final brightness = _computeCenterStripBrightness(image);
+      if (_isCalibrating) {
+        _calibrationSum += brightness;
+        _calibrationSamples += 1;
+        return;
+      }
+
+      if (!_isCalibrated || status != SprintStatus.running) {
+        _consecutiveTriggers = 0;
+        _firstTriggerTime = null;
+        return;
+      }
+
+      if (_finishDetected) return;
+
+      final diff = (brightness - _baselineBrightness).abs();
+      final threshold = _thresholdForSensitivity(_sensitivity);
+      if (diff >= threshold) {
+        _consecutiveTriggers += 1;
+        if (_consecutiveTriggers == 1) {
+          _firstTriggerTime = _stopwatch.elapsed;
+        }
+        if (_consecutiveTriggers >= 3) {
+          _finishDetected = true;
+          _triggerFinishFromCamera();
+        }
+      } else {
+        _consecutiveTriggers = 0;
+        _firstTriggerTime = null;
+      }
+    } finally {
+      _processingFrame = false;
+    }
+  }
+
+  void _triggerFinishFromCamera() {
+    final firstTime = _firstTriggerTime ?? _stopwatch.elapsed;
+    _stopSprint(overrideElapsed: firstTime);
+    _flashDetection();
+    _stopImageStream();
+  }
+
+  void _flashDetection() {
+    setState(() {
+      _detectionFlash = true;
+    });
+    Timer(const Duration(milliseconds: 250), () {
+      if (!mounted) return;
+      setState(() {
+        _detectionFlash = false;
+      });
+    });
+  }
+
+  double _computeCenterStripBrightness(CameraImage image) {
+    final width = image.width;
+    final height = image.height;
+    final stripWidth = (width * 0.10).round().clamp(1, width);
+    final startX = ((width - stripWidth) / 2).round();
+    final endX = (startX + stripWidth).clamp(0, width);
+
+    if (image.format.group == ImageFormatGroup.yuv420) {
+      final plane = image.planes.first;
+      final bytes = plane.bytes;
+      final bytesPerRow = plane.bytesPerRow;
+      int sum = 0;
+      int count = 0;
+      for (int y = 0; y < height; y += 2) {
+        final rowStart = y * bytesPerRow;
+        for (int x = startX; x < endX; x += 2) {
+          final index = rowStart + x;
+          if (index >= bytes.length) continue;
+          sum += bytes[index];
+          count += 1;
+        }
+      }
+      if (count == 0) return 0;
+      return sum / count;
+    }
+
+    // Fallback for BGRA on web: compute luma from RGB.
+    final plane = image.planes.first;
+    final bytes = plane.bytes;
+    final bytesPerRow = plane.bytesPerRow;
+    int sum = 0;
+    int count = 0;
+    for (int y = 0; y < height; y += 2) {
+      final rowStart = y * bytesPerRow;
+      for (int x = startX; x < endX; x += 2) {
+        final index = rowStart + (x * 4);
+        if (index + 2 >= bytes.length) continue;
+        final b = bytes[index];
+        final g = bytes[index + 1];
+        final r = bytes[index + 2];
+        final luma = (0.2126 * r + 0.7152 * g + 0.0722 * b).round();
+        sum += luma;
+        count += 1;
+      }
+    }
+    if (count == 0) return 0;
+    return sum / count;
+  }
+
+  Future<void> _startCalibration() async {
+    if (_isCalibrating) return;
+    if (_cameraService.controller == null ||
+        !_cameraService.controller!.value.isInitialized) {
+      await _initializeCamera();
+    }
+    if (_cameraService.controller == null ||
+        !_cameraService.controller!.value.isInitialized) {
+      return;
+    }
+
+    await _startImageStream();
+    setState(() {
+      _isCalibrating = true;
+      _isCalibrated = false;
+      _calibrationSecondsRemaining = 3;
+      _calibrationSum = 0;
+      _calibrationSamples = 0;
+      _baselineBrightness = 0;
+    });
+
+    _calibrationTimer?.cancel();
+    _calibrationTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted) return;
+      if (_calibrationSecondsRemaining <= 1) {
+        timer.cancel();
+        _completeCalibration();
+        return;
+      }
+      setState(() {
+        _calibrationSecondsRemaining -= 1;
+      });
+    });
+  }
+
+  void _completeCalibration() {
+    final double average = _calibrationSamples == 0
+        ? 0.0
+        : _calibrationSum / _calibrationSamples;
+    setState(() {
+      _baselineBrightness = average;
+      _isCalibrated = _calibrationSamples > 0;
+      _isCalibrating = false;
+      _calibrationSecondsRemaining = 3;
+    });
+  }
+
+  Widget _buildRing(
+    Color color, {
+    double size = 60,
+    double stroke = 5,
+  }) {
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        border: Border.all(
+          color: color.withOpacity(0.85),
+          width: stroke,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildRings() {
+    return Positioned(
+      top: 8,
+      left: 0,
+      right: 0,
+      child: IgnorePointer(
+        child: Opacity(
+          opacity: 0.2,
+          child: SizedBox(
+            height: 70,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                _buildRing(_ringBlue, size: 54, stroke: 4),
+                const SizedBox(width: 8),
+                _buildRing(_ringBlack, size: 54, stroke: 4),
+                const SizedBox(width: 8),
+                _buildRing(_ringRed, size: 54, stroke: 4),
+                const SizedBox(width: 8),
+                _buildRing(_ringYellow, size: 54, stroke: 4),
+                const SizedBox(width: 8),
+                _buildRing(_ringGreen, size: 54, stroke: 4),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCameraPane() {
+    final controller = _cameraService.controller;
+    if (_cameraLoading) {
+      return const Center(
+        child: CircularProgressIndicator(
+          color: Colors.white70,
+        ),
+      );
+    }
+
+    if (_cameraError != null) {
+      return Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Text(
+              _cameraError!,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                color: Colors.white70,
+                fontSize: 16,
+              ),
+            ),
+            const SizedBox(height: 16),
+            SizedBox(
+              height: 42,
+              child: OutlinedButton(
+                onPressed: _initializeCamera,
+                style: OutlinedButton.styleFrom(
+                  side: BorderSide(
+                    color: Colors.white.withOpacity(0.7),
+                    width: 1.5,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                child: const Text(
+                  'RETRY CAMERA',
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.white,
+                    letterSpacing: 1.0,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    if (controller == null || !controller.value.isInitialized) {
+      return Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            const Text(
+              'Camera unavailable.',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: Colors.white70,
+                fontSize: 16,
+              ),
+            ),
+            const SizedBox(height: 12),
+            SizedBox(
+              height: 42,
+              child: OutlinedButton(
+                onPressed: _initializeCamera,
+                style: OutlinedButton.styleFrom(
+                  side: BorderSide(
+                    color: Colors.white.withOpacity(0.7),
+                    width: 1.5,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                child: const Text(
+                  'ENABLE CAMERA',
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.white,
+                    letterSpacing: 1.0,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Center(
+      child: AspectRatio(
+        aspectRatio: controller.value.aspectRatio,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final stripWidth = constraints.maxWidth * 0.10;
+            final stripLeft = (constraints.maxWidth - stripWidth) / 2;
+            final glowOpacity = 0.25 + (_glowController.value * 0.35);
+            final showGlow = _isCalibrated && !_isCalibrating;
+
+            return Stack(
+              fit: StackFit.expand,
+              children: [
+                CameraPreview(controller),
+                Positioned(
+                  left: stripLeft,
+                  top: 0,
+                  bottom: 0,
+                  width: stripWidth,
+                  child: AnimatedBuilder(
+                    animation: _glowController,
+                    builder: (context, child) {
+                      final color = _detectionFlash
+                          ? Colors.greenAccent
+                          : Colors.white;
+                      return Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          Container(
+                            decoration: BoxDecoration(
+                              color: color.withOpacity(showGlow ? 0.08 : 0.04),
+                              boxShadow: showGlow
+                                  ? [
+                                      BoxShadow(
+                                        color: color.withOpacity(glowOpacity),
+                                        blurRadius: 18,
+                                        spreadRadius: 2,
+                                      ),
+                                    ]
+                                  : [],
+                            ),
+                          ),
+                          Align(
+                            alignment: Alignment.center,
+                            child: Container(
+                              width: 2,
+                              color: color.withOpacity(0.9),
+                            ),
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                ),
+                if (_detectionFlash)
+                  Container(
+                    color: Colors.green.withOpacity(0.18),
+                  ),
+                if (_isCalibrating)
+                  Container(
+                    color: Colors.black.withOpacity(0.35),
+                    child: Center(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          const Text(
+                            'Calibrating...',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 22,
+                              fontWeight: FontWeight.bold,
+                              letterSpacing: 1.1,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            'Clear the lane',
+                            style: TextStyle(
+                              color: Colors.white.withOpacity(0.8),
+                              fontSize: 16,
+                            ),
+                          ),
+                          const SizedBox(height: 16),
+                          Text(
+                            '$_calibrationSecondsRemaining',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 48,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                if (!_isCalibrated && !_isCalibrating)
+                  Container(
+                    color: Colors.black.withOpacity(0.35),
+                    padding: const EdgeInsets.all(24),
+                    child: Center(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          const Text(
+                            'Positioning Guide',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 22,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          Text(
+                            'Stand the phone upright at the finish line.\n'
+                            'Point the rear camera across the lane.\n'
+                            'Keep the background behind the line as clean as possible.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: Colors.white.withOpacity(0.85),
+                              fontSize: 14,
+                              height: 1.4,
+                            ),
+                          ),
+                          const SizedBox(height: 18),
+                          SizedBox(
+                            height: 44,
+                            child: ElevatedButton(
+                              onPressed: _startCalibration,
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: _ringGreen,
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                              ),
+                              child: const Text(
+                                'START CALIBRATION',
+                                style: TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.bold,
+                                  color: Colors.white,
+                                  letterSpacing: 1.0,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return DefaultTabController(
+      length: 2,
+      child: Scaffold(
+        backgroundColor: _navyDeep,
+        appBar: AppBar(
+          title: const Text('SPRINT FAT | OLYMPIC TIMING'),
+          centerTitle: true,
+          backgroundColor: Colors.transparent,
+          foregroundColor: Colors.white,
+          elevation: 0,
+          bottom: const TabBar(
+            indicatorColor: Colors.white,
+            labelStyle: TextStyle(
+              fontWeight: FontWeight.bold,
+              letterSpacing: 1.1,
+            ),
+            tabs: [
+              Tab(text: 'TIMING'),
+              Tab(text: 'HISTORY'),
+            ],
+          ),
+          actions: const [],
+        ),
+        body: TabBarView(
+          children: [
+            Column(
+        children: [
+          Expanded(
+            flex: 3,
+            child: Stack(
+              children: [
+                Container(
+                  decoration: const BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [_navy, _navyDeep],
+                    ),
+                  ),
+                  alignment: Alignment.center,
+                  child: _buildCameraPane(),
+                ),
+                _buildRings(),
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  top: MediaQuery.of(context).size.height * 0.3,
+                  child: Container(
+                    height: 3,
+                    decoration: BoxDecoration(
+                      color: _ringRed,
+                      boxShadow: [
+                        BoxShadow(
+                          color: _ringRed.withOpacity(0.45),
+                          blurRadius: 10,
+                          spreadRadius: 2,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                Positioned(
+                  top: 20,
+                  left: 0,
+                  right: 0,
+                  child: Center(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 24,
+                        vertical: 12,
+                      ),
+                      decoration: BoxDecoration(
+                        color: _getStatusColor(),
+                        borderRadius: BorderRadius.circular(30),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withOpacity(0.3),
+                            blurRadius: 8,
+                          ),
+                        ],
+                      ),
+                      child: Text(
+                        statusMessage,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 20,
+                          fontWeight: FontWeight.bold,
+                          letterSpacing: 1.2,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                if (status == SprintStatus.waitingToStart &&
+                    _countdownRemaining > 0)
+                  Center(
+                    child: Text(
+                      '$_countdownRemaining',
+                      style: TextStyle(
+                        fontSize: 180,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.white.withOpacity(0.9),
+                        shadows: [
+                          Shadow(
+                            color: Colors.black.withOpacity(0.7),
+                            blurRadius: 20,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          Container(
+            padding: const EdgeInsets.all(24.0),
+            decoration: BoxDecoration(
+              color: _navyDeep,
+              border: Border(
+                top: BorderSide(
+                  color: _gold.withOpacity(0.45),
+                  width: 1.5,
+                ),
+              ),
+            ),
+            child: Column(
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  children: [
+                    Column(
+                      children: [
+                        const Text(
+                          'DISTANCE',
+                          style: TextStyle(
+                            color: Colors.white70,
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                            letterSpacing: 1.2,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        DropdownButton<String>(
+                          value: selectedDistance,
+                          dropdownColor: _navy,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 24,
+                            fontWeight: FontWeight.bold,
+                          ),
+                          items: distances.map((distance) {
+                            return DropdownMenuItem(
+                              value: distance,
+                              child: Text(distance),
+                            );
+                          }).toList(),
+                          onChanged: status == SprintStatus.ready
+                              ? (value) {
+                                  setState(() {
+                                    selectedDistance = value!;
+                                  });
+                                }
+                              : null,
+                        ),
+                      ],
+                    ),
+                    Column(
+                      children: [
+                        const Text(
+                          'START DELAY',
+                          style: TextStyle(
+                            color: Colors.white70,
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                            letterSpacing: 1.2,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        DropdownButton<int>(
+                          value: startDelay,
+                          dropdownColor: _navy,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 24,
+                            fontWeight: FontWeight.bold,
+                          ),
+                          items: delayOptions.map((delay) {
+                            return DropdownMenuItem(
+                              value: delay,
+                              child: Text('${delay}s'),
+                            );
+                          }).toList(),
+                          onChanged: status == SprintStatus.ready
+                              ? (value) {
+                                  setState(() {
+                                    startDelay = value!;
+                                  });
+                                }
+                              : null,
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 18),
+                Column(
+                  children: [
+                    const Text(
+                      'SENSITIVITY',
+                      style: TextStyle(
+                        color: Colors.white70,
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        letterSpacing: 1.2,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    SliderTheme(
+                      data: SliderTheme.of(context).copyWith(
+                        activeTrackColor: _gold,
+                        inactiveTrackColor: _gold.withOpacity(0.2),
+                        thumbColor: Colors.white,
+                        overlayColor: _gold.withOpacity(0.2),
+                      ),
+                      child: Slider(
+                        min: 1,
+                        max: 100,
+                        divisions: 99,
+                        value: _sensitivity,
+                        onChanged: status == SprintStatus.ready &&
+                                !_isCalibrating
+                            ? (value) {
+                                setState(() {
+                                  _sensitivity = value;
+                                });
+                                _saveSensitivity(value);
+                              }
+                            : null,
+                      ),
+                    ),
+                    Text(
+                      '${_sensitivity.round()} / 100',
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 22),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    vertical: 24,
+                  ),
+                  decoration: BoxDecoration(
+                    color: _navy,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: _gold,
+                      width: 2.5,
+                    ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: _gold.withOpacity(0.25),
+                        blurRadius: 18,
+                        spreadRadius: 1,
+                      ),
+                    ],
+                  ),
+                  child: Text(
+                    timeText,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      fontSize: 72,
+                      fontWeight: FontWeight.bold,
+                      color: Colors.white,
+                      fontFamily: 'Courier',
+                      letterSpacing: 4,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 30),
+                const SizedBox(height: 18),
+                if (status == SprintStatus.ready)
+                  SizedBox(
+                    width: double.infinity,
+                    height: 60,
+                    child: ElevatedButton(
+                      onPressed: _isCalibrated && !_isCalibrating
+                          ? _startSprint
+                          : null,
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: _ringGreen,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                      child: const Text(
+                        'START SPRINT',
+                        style: TextStyle(
+                          fontSize: 24,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.white,
+                          letterSpacing: 1.1,
+                        ),
+                      ),
+                    ),
+                  ),
+                if (status == SprintStatus.waitingToStart ||
+                    status == SprintStatus.countdown)
+                  SizedBox(
+                    width: double.infinity,
+                    height: 60,
+                    child: ElevatedButton(
+                      onPressed: _cancel,
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: _ringRed,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                      child: const Text(
+                        'CANCEL',
+                        style: TextStyle(
+                          fontSize: 24,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.white,
+                          letterSpacing: 1.1,
+                        ),
+                      ),
+                    ),
+                  ),
+                if (status == SprintStatus.running)
+                  SizedBox(
+                    width: double.infinity,
+                    height: 60,
+                    child: ElevatedButton(
+                      onPressed: _stopSprint,
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: _ringRed,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                      child: const Text(
+                        'STOP (Manual)',
+                        style: TextStyle(
+                          fontSize: 24,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.white,
+                          letterSpacing: 1.1,
+                        ),
+                      ),
+                    ),
+                  ),
+                if (status == SprintStatus.finished)
+                  Row(
+                    children: [
+                      Expanded(
+                        child: SizedBox(
+                          height: 60,
+                          child: ElevatedButton(
+                            onPressed: _reset,
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: _ringBlue,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                            ),
+                            child: const Text(
+                              'RESET',
+                              style: TextStyle(
+                                fontSize: 20,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.white,
+                                letterSpacing: 1.1,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: SizedBox(
+                          height: 60,
+                          child: OutlinedButton(
+                            onPressed: _hasSavedCurrentRun ? null : _saveRun,
+                            style: OutlinedButton.styleFrom(
+                              side: const BorderSide(
+                                color: Colors.white,
+                                width: 2,
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                            ),
+                            child: const Text(
+                              'SAVE',
+                              style: TextStyle(
+                                fontSize: 20,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.white,
+                                letterSpacing: 1.1,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+              ],
+            ),
+          ),
+        ],
+            ),
+            Container(
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [_navy, _navyDeep],
+                ),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.all(20),
+                child: _runHistory.isEmpty
+                    ? const Center(
+                        child: Text(
+                          'No runs saved yet.',
+                          style: TextStyle(
+                            color: Colors.white70,
+                            fontSize: 18,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      )
+                    : Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            'RUN HISTORY',
+                            style: TextStyle(
+                              color: Colors.white70,
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                              letterSpacing: 1.2,
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          Expanded(
+                            child: ListView.separated(
+                              itemCount: _runHistory.length,
+                              separatorBuilder: (_, __) =>
+                                  const SizedBox(height: 8),
+                              itemBuilder: (context, index) {
+                                final entry = _runHistory[index];
+                                return Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 16,
+                                    vertical: 14,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: _navyDeep,
+                                    borderRadius: BorderRadius.circular(12),
+                                    border: Border.all(
+                                      color: _gold.withOpacity(0.6),
+                                      width: 1,
+                                    ),
+                                  ),
+                                  child: Row(
+                                    mainAxisAlignment:
+                                        MainAxisAlignment.spaceBetween,
+                                    children: [
+                                      Text(
+                                        entry.distance,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 18,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                      Text(
+                                        entry.time,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 18,
+                                          fontWeight: FontWeight.bold,
+                                          fontFamily: 'Courier',
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                              },
+                            ),
+                          ),
+                        ],
+                      ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+}
+
+class _RunEntry {
+  const _RunEntry({
+    required this.distance,
+    required this.time,
+  });
+
+  final String distance;
+  final String time;
+}
