@@ -8,6 +8,7 @@ class SoundService {
   final AudioPlayer _markPlayer = AudioPlayer();
   final AudioPlayer _setPlayer = AudioPlayer();
   final AudioPlayer _gunshotPlayer = AudioPlayer();
+  AudioSession? _session;
   bool _ready = false;
   bool _webUnlocked = false;
   String? errorMessage;
@@ -15,8 +16,8 @@ class SoundService {
   Future<void> init() async {
     if (_ready) return;
     try {
-      final session = await AudioSession.instance;
-      await session.configure(const AudioSessionConfiguration.music());
+      _session = await AudioSession.instance;
+      await _session!.configure(const AudioSessionConfiguration.music());
 
       await _markPlayer.setAsset(
         'assets/sounds/on_your_marks.wav',
@@ -43,39 +44,56 @@ class SoundService {
     }
   }
 
-  Future<void> playOnYourMarks() async {
+  Future<bool> _ensureReady() async {
     if (!_ready) {
       await init();
     }
-    if (!_ready) return;
+    if (!_ready) return false;
     try {
-      await _markPlayer.setVolume(1.0);
-      await _markPlayer.seek(Duration.zero);
-      await _markPlayer.play();
+      await _session?.setActive(true);
     } catch (e) {
-      debugPrint('SoundService marks error: $e');
+      debugPrint('SoundService session activate error: $e');
     }
+    return true;
+  }
+
+  Future<void> _playWithRetry(
+    AudioPlayer player,
+    String assetPath,
+  ) async {
+    final ok = await _ensureReady();
+    if (!ok) return;
+    try {
+      await player.setVolume(1.0);
+      await player.seek(Duration.zero);
+      await player.play();
+      return;
+    } catch (e) {
+      debugPrint('SoundService play error: $e');
+    }
+
+    // Retry once: re-load asset, then try again.
+    try {
+      await player.setAsset(assetPath, preload: true);
+      await player.setVolume(1.0);
+      await player.seek(Duration.zero);
+      await player.play();
+    } catch (e) {
+      debugPrint('SoundService retry error: $e');
+    }
+  }
+
+  Future<void> playOnYourMarks() async {
+    await _playWithRetry(_markPlayer, 'assets/sounds/on_your_marks.wav');
   }
 
   Future<void> playGetSet() async {
-    if (!_ready) {
-      await init();
-    }
-    if (!_ready) return;
-    try {
-      await _setPlayer.setVolume(1.0);
-      await _setPlayer.seek(Duration.zero);
-      await _setPlayer.play();
-    } catch (e) {
-      debugPrint('SoundService set error: $e');
-    }
+    await _playWithRetry(_setPlayer, 'assets/sounds/get_set.wav');
   }
 
   Future<void> prewarmGunshot() async {
-    if (!_ready) {
-      await init();
-    }
-    if (!_ready) return;
+    final ok = await _ensureReady();
+    if (!ok) return;
     final gunshotAsset =
         kIsWeb ? 'assets/sounds/gunshot.wav' : 'assets/sounds/gunshot.mp3';
     try {
@@ -88,10 +106,8 @@ class SoundService {
   Future<void> playGunshot({
     required VoidCallback onPlaybackStarted,
   }) async {
-    if (!_ready) {
-      await init();
-    }
-    if (!_ready) return;
+    final ok = await _ensureReady();
+    if (!ok) return;
     StreamSubscription<PlayerState>? sub;
     final started = Completer<void>();
     sub = _gunshotPlayer.playerStateStream.listen(
@@ -119,6 +135,19 @@ class SoundService {
       await started.future;
     } catch (e) {
       debugPrint('SoundService gunshot error: $e');
+      // Retry once: re-load asset and play again.
+      try {
+        final gunshotAsset = kIsWeb
+            ? 'assets/sounds/gunshot.wav'
+            : 'assets/sounds/gunshot.mp3';
+        await _gunshotPlayer.setAsset(gunshotAsset, preload: true);
+        await _gunshotPlayer.setVolume(1.0);
+        await _gunshotPlayer.seek(Duration.zero);
+        await _gunshotPlayer.play();
+        await started.future;
+      } catch (retryError) {
+        debugPrint('SoundService gunshot retry error: $retryError');
+      }
     } finally {
       await sub?.cancel();
     }
@@ -126,10 +155,8 @@ class SoundService {
 
   Future<void> unlockForWebIfNeeded() async {
     if (!kIsWeb || _webUnlocked) return;
-    if (!_ready) {
-      await init();
-    }
-    if (!_ready) return;
+    final ok = await _ensureReady();
+    if (!ok) return;
     try {
       // Unlock autoplay on web using a user gesture.
       await _gunshotPlayer.setVolume(0);

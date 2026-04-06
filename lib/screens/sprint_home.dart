@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 
 import 'package:camera/camera.dart';
@@ -19,6 +20,7 @@ class SprintHomePage extends StatefulWidget {
 
 class _SprintHomePageState extends State<SprintHomePage>
     with TickerProviderStateMixin, WidgetsBindingObserver {
+  static const String _runHistoryKey = 'sprint_run_history';
   static const Color _navy = Color(0xFF0B1B2B);
   static const Color _navyDeep = Color(0xFF07121E);
   static const Color _gold = Color(0xFFC9A227);
@@ -62,7 +64,8 @@ class _SprintHomePageState extends State<SprintHomePage>
   final List<Timer> _pendingTimers = [];
   final Random _rng = Random();
 
-  final List<String> distances = ['30m', '60m', '100m', '200m'];
+  final List<String> distances =
+      List.generate(41, (index) => '${index * 10}m');
   final List<int> delayOptions = [3, 5, 10, 15, 20, 30];
   final List<_RunEntry> _runHistory = [];
 
@@ -77,6 +80,7 @@ class _SprintHomePageState extends State<SprintHomePage>
       duration: const Duration(milliseconds: 1200),
     )..repeat(reverse: true);
     _loadSensitivity();
+    _loadRunHistory();
     _initializeCamera();
   }
 
@@ -261,13 +265,50 @@ class _SprintHomePageState extends State<SprintHomePage>
         _RunEntry(
           distance: selectedDistance,
           time: timeText,
+          timestamp: DateTime.now(),
         ),
       );
     });
+    _saveRunHistory();
   }
 
   void _cancel() {
     _reset();
+  }
+
+  Future<void> _clearHistory() async {
+    final confirmed = await _confirmClearHistory();
+    if (!confirmed) return;
+    setState(() {
+      _runHistory.clear();
+    });
+    _saveRunHistory();
+  }
+
+  Future<bool> _confirmClearHistory() async {
+    if (!mounted) return false;
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (context) {
+        return AlertDialog(
+          title: const Text('Clear history?'),
+          content: const Text(
+            'This will permanently remove all saved runs.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('Clear'),
+            ),
+          ],
+        );
+      },
+    );
+    return result ?? false;
   }
 
   Color _getStatusColor() {
@@ -368,6 +409,75 @@ class _SprintHomePageState extends State<SprintHomePage>
   Future<void> _saveSensitivity(double value) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setDouble('sprint_sensitivity', value);
+  }
+
+  Future<void> _loadRunHistory() async {
+    final prefs = await SharedPreferences.getInstance();
+    final stored = prefs.getString(_runHistoryKey);
+    if (stored == null || stored.isEmpty) return;
+    try {
+      final decoded = jsonDecode(stored);
+      if (decoded is! List) return;
+      _runHistory
+        ..clear()
+        ..addAll(decoded.whereType<Map>().map((item) {
+          final distance = item['distance'];
+          final time = item['time'];
+          final timestampRaw = item['timestamp'];
+          DateTime? timestamp;
+          if (timestampRaw is String) {
+            timestamp = DateTime.tryParse(timestampRaw);
+          }
+          if (distance is String && time is String) {
+            return _RunEntry(
+              distance: distance,
+              time: time,
+              timestamp: timestamp,
+            );
+          }
+          return null;
+        }).whereType<_RunEntry>());
+      if (!mounted) return;
+      setState(() {});
+    } catch (_) {}
+  }
+
+  Future<void> _saveRunHistory() async {
+    final prefs = await SharedPreferences.getInstance();
+    final payload = _runHistory
+        .map((entry) => {
+              'distance': entry.distance,
+              'time': entry.time,
+              'timestamp': entry.timestamp?.toIso8601String(),
+            })
+        .toList();
+    await prefs.setString(_runHistoryKey, jsonEncode(payload));
+  }
+
+  String _formatTimestamp(DateTime timestamp) {
+    const months = [
+      'Jan',
+      'Feb',
+      'Mar',
+      'Apr',
+      'May',
+      'Jun',
+      'Jul',
+      'Aug',
+      'Sep',
+      'Oct',
+      'Nov',
+      'Dec',
+    ];
+    final month = months[timestamp.month - 1];
+    final day = timestamp.day;
+    final year = timestamp.year;
+    int hour = timestamp.hour;
+    final minute = timestamp.minute.toString().padLeft(2, '0');
+    final period = hour >= 12 ? 'PM' : 'AM';
+    hour = hour % 12;
+    if (hour == 0) hour = 12;
+    return '$month $day, $year $hour:$minute $period';
   }
 
   Future<void> _startImageStream() async {
@@ -856,6 +966,42 @@ class _SprintHomePageState extends State<SprintHomePage>
     );
   }
 
+  Widget _buildFinishIndicator() {
+    final showIndicator =
+        status == SprintStatus.running || status == SprintStatus.finished;
+    if (!showIndicator) return const SizedBox.shrink();
+    final detected = _finishDetected;
+    final manualStop = status == SprintStatus.finished && !detected;
+    final color = detected
+        ? _ringGreen
+        : manualStop
+            ? _ringRed
+            : Colors.white24;
+    final label = detected
+        ? 'FINISH DETECTED'
+        : manualStop
+            ? 'MANUAL STOP'
+            : 'FINISH ARMED';
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 200),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      decoration: BoxDecoration(
+        color: color.withOpacity(detected ? 0.2 : 0.12),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: color, width: 1.2),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          color: detected ? Colors.white : Colors.white70,
+          fontWeight: FontWeight.bold,
+          letterSpacing: 1.1,
+          fontSize: 12,
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return DefaultTabController(
@@ -1141,7 +1287,8 @@ class _SprintHomePageState extends State<SprintHomePage>
                     ),
                   ),
                 ),
-                const SizedBox(height: 30),
+                const SizedBox(height: 12),
+                _buildFinishIndicator(),
                 const SizedBox(height: 18),
                 if (status == SprintStatus.ready)
                   SizedBox(
@@ -1299,14 +1446,37 @@ class _SprintHomePageState extends State<SprintHomePage>
                     : Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          const Text(
-                            'RUN HISTORY',
-                            style: TextStyle(
-                              color: Colors.white70,
-                              fontSize: 12,
-                              fontWeight: FontWeight.bold,
-                              letterSpacing: 1.2,
-                            ),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              const Text(
+                                'RUN HISTORY',
+                                style: TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold,
+                                  letterSpacing: 1.2,
+                                ),
+                              ),
+                              TextButton(
+                                onPressed:
+                                    _runHistory.isEmpty ? null : _clearHistory,
+                                style: TextButton.styleFrom(
+                                  foregroundColor: Colors.white,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 6,
+                                  ),
+                                ),
+                                child: const Text(
+                                  'CLEAR',
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    letterSpacing: 1.1,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
                           const SizedBox(height: 12),
                           Expanded(
@@ -1329,27 +1499,46 @@ class _SprintHomePageState extends State<SprintHomePage>
                                       width: 1,
                                     ),
                                   ),
-                                  child: Row(
-                                    mainAxisAlignment:
-                                        MainAxisAlignment.spaceBetween,
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
                                     children: [
-                                      Text(
-                                        entry.distance,
-                                        style: const TextStyle(
-                                          color: Colors.white,
-                                          fontSize: 18,
-                                          fontWeight: FontWeight.w600,
-                                        ),
+                                      Row(
+                                        mainAxisAlignment:
+                                            MainAxisAlignment.spaceBetween,
+                                        children: [
+                                          Text(
+                                            entry.distance,
+                                            style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 18,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                          Text(
+                                            entry.time,
+                                            style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 18,
+                                              fontWeight: FontWeight.bold,
+                                              fontFamily: 'Courier',
+                                            ),
+                                          ),
+                                        ],
                                       ),
-                                      Text(
-                                        entry.time,
-                                        style: const TextStyle(
-                                          color: Colors.white,
-                                          fontSize: 18,
-                                          fontWeight: FontWeight.bold,
-                                          fontFamily: 'Courier',
+                                      if (entry.timestamp != null) ...[
+                                        const SizedBox(height: 6),
+                                        Text(
+                                          _formatTimestamp(entry.timestamp!),
+                                          style: TextStyle(
+                                            color:
+                                                Colors.white.withOpacity(0.65),
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w600,
+                                            letterSpacing: 0.4,
+                                          ),
                                         ),
-                                      ),
+                                      ],
                                     ],
                                   ),
                                 );
@@ -1372,8 +1561,10 @@ class _RunEntry {
   const _RunEntry({
     required this.distance,
     required this.time,
+    this.timestamp,
   });
 
   final String distance;
   final String time;
+  final DateTime? timestamp;
 }
