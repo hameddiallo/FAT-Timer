@@ -38,6 +38,7 @@ dependencies:
   just_audio: ^0.10.5
   audio_session: ^0.1.25
   shared_preferences: ^2.3.3
+  video_player: ^2.11.1
 
 dev_dependencies:
   flutter_test:
